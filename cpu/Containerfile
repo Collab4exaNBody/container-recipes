@@ -1,0 +1,140 @@
+# Clean CPU image for onika + exaNBody (+ optional exaStamp)
+#
+# Stages:
+#   deps     : Ubuntu 24.04 toolchain (GCC 13, CMake 3.28, OpenMPI, yaml-cpp, ...)
+#   src-git  : sources cloned from GitHub (default)
+#   src-local: sources copied from local checkouts (--build-context)
+#   build    : configure / build / install into /opt  (usable as a dev image)
+#   runtime  : slim image with runtime libraries + /opt installs only (default)
+#
+# Compiler: --build-arg COMPILER=gcc (default, GCC 13 + libgomp) or clang (clang 18 + libomp),
+# the same toolchains as the "CMake CPU GCC" / "CMake CPU Clang" GitHub CI (ubuntu-24.04 runner).
+#
+# Examples (see build_image.sh, and run_tests.sh for ctest):
+#   podman build -t exanb:cpu .
+#   podman build -t exanb:cpu-clang --build-arg COMPILER=clang .
+#   podman build -t exanb:cpu --build-arg BUILD_EXASTAMP=OFF .
+#   podman build -t exanb:cpu --build-arg SRC=local \
+#       --build-context onika=../../onika --build-context exanbody=../../exaNBody \
+#       --build-context exastamp=../../exaStamp .
+#   podman build -t exanb:cpu-dev --target build .
+
+ARG UBUNTU_VERSION=24.04
+ARG SRC=git
+
+############################################################################
+FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS deps
+ARG COMPILER=gcc
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        build-essential cmake git ca-certificates pkg-config \
+        libyaml-cpp-dev libopenmpi-dev openmpi-bin \
+        zlib1g-dev libopenblas-dev liblapack-dev \
+        $( [ "${COMPILER}" = "clang" ] && echo clang libomp-dev ) \
+ && rm -rf /var/lib/apt/lists/*
+# CMake picks the compiler from CC/CXX
+ENV CC=${COMPILER}
+RUN if [ "${COMPILER}" = "clang" ]; then echo clang++ ; else echo g++ ; fi > /etc/cxx-name \
+ && $(cat /etc/cxx-name) --version
+
+############################################################################
+FROM deps AS src-git
+ARG ONIKA_REPO=https://github.com/Collab4exaNBody/onika.git
+ARG ONIKA_REF=main
+ARG EXANBODY_REPO=https://github.com/Collab4exaNBody/exaNBody.git
+ARG EXANBODY_REF=main
+ARG EXASTAMP_REPO=https://github.com/Collab4exaNBody/exaStamp.git
+ARG EXASTAMP_REF=main
+ARG BUILD_EXASTAMP=ON
+# *_REF: branch, tag or commit SHA. build_image.sh resolves branches to SHAs,
+# so a new push changes the build arg and invalidates this cached layer.
+RUN fetch() { git init -q "$3" && git -C "$3" fetch -q --depth 1 "$1" "$2" \
+              && git -C "$3" checkout -q FETCH_HEAD \
+              && echo "$1 $2 $(git -C "$3" rev-parse HEAD)" | tee "$3/.source_commit" ; } \
+ && fetch ${ONIKA_REPO}    ${ONIKA_REF}    /src/onika \
+ && fetch ${EXANBODY_REPO} ${EXANBODY_REF} /src/exaNBody \
+ && if [ "${BUILD_EXASTAMP}" = "ON" ]; then \
+      fetch ${EXASTAMP_REPO} ${EXASTAMP_REF} /src/exaStamp ; \
+    else mkdir -p /src/exaStamp ; fi
+
+############################################################################
+# Requires --build-context onika=... exanbody=... exastamp=...
+# (exastamp may point to an empty directory when BUILD_EXASTAMP=OFF)
+FROM deps AS src-local
+COPY --from=onika    . /src/onika
+COPY --from=exanbody . /src/exaNBody
+COPY --from=exastamp . /src/exaStamp
+
+############################################################################
+FROM src-${SRC} AS build
+# setup-env.sh scripts are bash (not dash) scripts
+SHELL ["/bin/bash", "-c"]
+ARG BUILD_EXASTAMP=ON
+ARG BUILD_TYPE=Release
+# Portable default; use -march=native only if the image stays on this machine
+ARG ARCH_FLAGS="-march=x86-64-v3"
+ARG NJOBS=8
+ARG EXANB_CMAKE_ARGS="-DEXANB_BUILD_CONTRIB_MD=ON -DEXANB_BUILD_MICROSTAMP=ON -DEXANB_BUILD_CONTRIB_PI=ON -DEXANB_BUILD_MICROCOSMOS=ON -DSNAP_CPU_USE_LOCKS=ON -DSNAP_FP32_MATH=OFF"
+ARG XSP_CMAKE_ARGS="-DEXASTAMP_MLIP_SNAP_BUILD=ON -DEXASTAMP_MLIP_MTP_BUILD=ON -DEXASTAMP_MLIP_POD_BUILD=ON"
+# LCHBOP does not build with clang (double -> ssize_t narrowing), disabled for COMPILER=clang (as in the Clang CI)
+ARG COMPILER=gcc
+# '-k' keeps building after a failed target, to collect every error in one log
+ARG BUILD_KEEP_GOING=OFF
+
+# OpenMPI refuses to run as root otherwise (rootless podman maps root to you)
+ENV OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 \
+    OMPI_MCA_rmaps_base_oversubscribe=1
+
+RUN cmake -S /src/onika -B /build/onika \
+        -DCMAKE_CXX_COMPILER=$(cat /etc/cxx-name) \
+        -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
+        -DCMAKE_INSTALL_PREFIX=/opt/onika \
+        -DONIKA_ARCH_FLAGS="${ARCH_FLAGS}" \
+ && cmake --build /build/onika -j ${NJOBS} --target install \
+ && /opt/onika/bin/onikarun /dev/null
+
+RUN . /opt/onika/bin/setup-env.sh || true ; \
+    cmake -S /src/exaNBody -B /build/exaNBody \
+        -DCMAKE_CXX_COMPILER=$(cat /etc/cxx-name) \
+        -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
+        -DCMAKE_INSTALL_PREFIX=/opt/exaNBody \
+        -Donika_DIR=/opt/onika \
+        ${EXANB_CMAKE_ARGS} \
+ && cmake --build /build/exaNBody -j ${NJOBS} --target install
+
+RUN if [ "${BUILD_EXASTAMP}" = "ON" ]; then \
+      . /opt/exaNBody/bin/setup-env.sh || true ; \
+      cmake -S /src/exaStamp -B /build/exaStamp \
+          -DCMAKE_CXX_COMPILER=$(cat /etc/cxx-name) \
+          -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
+          -DCMAKE_INSTALL_PREFIX=/opt/exaStamp \
+          -DexaNBody_DIR=/opt/exaNBody \
+          ${XSP_CMAKE_ARGS} \
+          $( [ "${COMPILER}" = "clang" ] && echo -DONIKA_BUILD_exaStampLCHBOP=OFF ) \
+   && cmake --build /build/exaStamp -j ${NJOBS} --target install \
+            $( [ "${BUILD_KEEP_GOING}" = "ON" ] && echo -- -k ) ; \
+    fi && mkdir -p /opt/exaStamp \
+ && for p in onika exaNBody exaStamp ; do \
+      [ -f /src/$p/.source_commit ] && cp /src/$p/.source_commit /opt/$p/SOURCE_COMMIT || true ; \
+    done
+
+ENV PATH=/opt/exaStamp/bin:/opt/exaNBody/bin:/opt/onika/bin:${PATH}
+WORKDIR /work
+
+############################################################################
+FROM docker.io/library/ubuntu:${UBUNTU_VERSION} AS runtime
+ARG COMPILER=gcc
+ENV DEBIAN_FRONTEND=noninteractive
+# OpenMP runtime: libgomp (GCC) or libomp (clang)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        libyaml-cpp0.8 openmpi-bin libopenmpi3t64 zlib1g \
+        libopenblas0 liblapack3 \
+        $( [ "${COMPILER}" = "clang" ] && echo libomp5 || echo libgomp1 ) \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt /opt
+ENV PATH=/opt/exaStamp/bin:/opt/exaNBody/bin:/opt/onika/bin:${PATH} \
+    OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 \
+    OMPI_MCA_rmaps_base_oversubscribe=1
+WORKDIR /work
